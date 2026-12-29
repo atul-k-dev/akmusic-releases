@@ -1,0 +1,3 @@
+# Normalize text consistently across the Android project.
+* text=auto
+native/ffmpeg/build.sh text eol=lf
