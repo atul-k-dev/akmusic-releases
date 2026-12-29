@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -32,6 +33,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.gestures.snapping.SnapPosition
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -43,6 +46,8 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -63,11 +68,13 @@ import com.music.bitchord.ui.player.PlayerPlatform
 import com.music.bitchord.ui.player.PlayerSettings
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.graphicsLayer
@@ -101,6 +108,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -123,31 +131,22 @@ import com.music.bitchord.ui.components.longPressMenuClickable
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.PI
-import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
-/*
- * Home's "Top Picks for You": Apple Music's lead row of tall cards, each one
- * a station, a mood, an artist or a new release picked for this listener.
- *
- * The two "Made for You" stations are drawn here rather than shipped as video:
- * the same folded-paper chevrons and the fan of shards, as vector paths on a
- * Canvas whose phase is read only in the draw pass, so the animation repaints
- * the card without recomposing it, and stops when the row scrolls away and the
- * card leaves composition.
- */
+// The six Radio covers use native drawing and share the row's motion policy.
+// Only artist and release cards need the video decoder.
 
 /** Width over height: Apple's cards are a 3:4 portrait. */
 private const val TOP_PICK_RATIO = 0.75f
 
 /** Share of the row a card takes, so the next one shows past it. */
-private const val TOP_PICK_FRACTION = 0.60f
+private const val TOP_PICK_FRACTION = 0.72f
 
 /** Held back on a tablet, so a card doesn't blow up into a poster. */
-private val TOP_PICK_MAX_WIDTH = 280.dp
+private val TOP_PICK_MAX_WIDTH = 285.dp
 
-private val TopPickShape = RoundedCornerShape(14.dp)
+private val TopPickShape = RoundedCornerShape(18.dp)
 
 private fun topPickWidth(available: Dp): Dp = minOf(available * TOP_PICK_FRACTION, TOP_PICK_MAX_WIDTH)
 
@@ -161,6 +160,8 @@ internal fun TopPicksShelf(
     onLongPress: ((TopPick) -> Unit)?,
 ) {
     val rowState = rememberLazyListState()
+    val motionScale = rememberCoroutineScope().coroutineContext[MotionDurationScale]
+    val canAnimate = LocalArtworkMotion.current && motionScale?.scaleFactor != 0f
     // Which cards turned out to have a clip, by index, and which one plays.
     val hasClip = remember(picks) { mutableStateMapOf<Int, Boolean>() }
     var owner by remember(picks) { mutableIntStateOf(-1) }
@@ -179,9 +180,15 @@ internal fun TopPicksShelf(
                     contentPadding = PaddingValues(horizontal = HOME_GUTTER),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     state = rowState,
+                    flingBehavior = rememberSnapFlingBehavior(rowState, SnapPosition.Start),
                 ) {
                     itemsIndexed(picks, key = { index, pick -> "$index:${pick.kind}:${pick.title}" }) { index, pick ->
+                        // LazyRow also composes neighbours ahead of a swipe.
+                        val visible by remember(rowState, index) {
+                            derivedStateOf { rowState.layoutInfo.visibleItemsInfo.any { it.index == index } }
+                        }
                         CompositionLocalProvider(
+                            LocalArtworkMotion provides (canAnimate && visible),
                             LocalClipSlot provides ClipSlot(
                                 mayPlay = index == owner,
                                 onClipFound = { found -> hasClip[index] = found },
@@ -263,10 +270,16 @@ private fun cardText(pick: TopPick, listenerName: String?): CardText {
             title = pick.title,
             subtitle = pick.subtitle,
         )
-        TopPickKind.NEW_RELEASE_MIX -> CardText(
-            eyebrow = stringResource(Res.string.top_pick_made_for_you),
+        TopPickKind.MY_SUPERMIX, TopPickKind.DISCOVER_MIX, TopPickKind.NEW_RELEASE_MIX,
+        TopPickKind.REPLAY_MIX, TopPickKind.ARCHIVE_MIX, TopPickKind.LIKED_MUSIC -> CardText(
+            eyebrow = stringResource(
+                if (pick.kind == TopPickKind.LIKED_MUSIC) Res.string.shelf_from_your_library
+                else Res.string.top_pick_made_for_you,
+            ),
             title = pick.title,
-            subtitle = pick.subtitle,
+            subtitle = if (LocalDensity.current.fontScale <= 1.4f &&
+                (pick.kind == TopPickKind.NEW_RELEASE_MIX || pick.kind == TopPickKind.REPLAY_MIX)
+            ) localizeCardSubtitle(pick.subtitle) else "",
         )
         TopPickKind.DISCOVERY_STATION -> CardText(
             eyebrow = stringResource(Res.string.top_pick_made_for_you),
@@ -293,20 +306,36 @@ private fun TopPickCard(
             .aspectRatio(TOP_PICK_RATIO)
             .clip(TopPickShape)
             .coverSource(pick.browseId, coverArt)
-            .border(Dp.Hairline, Color.White.copy(.30f), TopPickShape)
+            .border(Dp.Hairline, Color.White.copy(.22f), TopPickShape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .longPressMenuClickable(onClick = { onClick(pick, text.title) }, onLongClick = longPress)
             .contextClick(longPress),
     ) {
         val eyebrowColor: Color
         when (pick.kind) {
-            TopPickKind.PERSONAL_STATION -> {
+            TopPickKind.PERSONAL_STATION, TopPickKind.MY_SUPERMIX -> {
                 PersonalStationArt(Modifier.fillMaxSize())
                 eyebrowColor = Color(0xFFFFD2DA)
             }
-            TopPickKind.DISCOVERY_STATION -> {
+            TopPickKind.DISCOVERY_STATION, TopPickKind.DISCOVER_MIX -> {
                 DiscoveryStationArt(Modifier.fillMaxSize())
                 eyebrowColor = Color(0xFFCDBDFF)
+            }
+            TopPickKind.NEW_RELEASE_MIX -> {
+                NewMusicArt()
+                eyebrowColor = Color(0xFFFFDEE7)
+            }
+            TopPickKind.REPLAY_MIX -> {
+                ReplayMixArt()
+                eyebrowColor = Color(0xFFFFE69D)
+            }
+            TopPickKind.ARCHIVE_MIX -> {
+                ArtistCollageArt(pick.images, ArchivePalette, Modifier.fillMaxSize(), albums = true)
+                eyebrowColor = ArchivePalette.eyebrow
+            }
+            TopPickKind.LIKED_MUSIC -> {
+                LikedMusicArt()
+                eyebrowColor = Color(0xFFFFCFE4)
             }
             TopPickKind.MOOD -> {
                 val style = (pick.mood ?: TopPickMood.FEEL_GOOD).style()
@@ -318,16 +347,13 @@ private fun TopPickCard(
                 ArtistCollageArt(pick.images, palette, Modifier.fillMaxSize())
                 eyebrowColor = palette.eyebrow
             }
-            TopPickKind.LATEST_RELEASE, TopPickKind.NEW_RELEASE_MIX -> {
+            TopPickKind.LATEST_RELEASE -> {
                 ReleaseArt(
                     pick.images.firstOrNull(),
                     Modifier.fillMaxSize(),
                     coverArt,
-                    // A New Release Mix is a playlist; only a real release has a sleeve that moves.
-                    motion = pick.takeIf { it.kind == TopPickKind.LATEST_RELEASE }?.let { release ->
-                        CardMotionSource(release.browseId ?: release.title) {
-                            AppUi.host.releaseMotion(release.title, release.artistName.orEmpty())
-                        }
+                    motion = CardMotionSource(pick.browseId ?: pick.title) {
+                        AppUi.host.releaseMotion(pick.title, pick.artistName.orEmpty())
                     },
                 )
                 eyebrowColor = PhotoEyebrow
@@ -358,7 +384,44 @@ private fun TopPickCard(
                 eyebrowColor = PhotoEyebrow
             }
         }
+        if (pick.kind.mixTitle != null || pick.kind == TopPickKind.ARTIST_AND_SIMILAR) {
+            Box(Modifier.fillMaxSize().background(CaptionShade))
+        }
+        if (pick.kind == TopPickKind.LATEST_RELEASE || pick.kind == TopPickKind.FEATURED_ARTIST) {
+            Box(Modifier.fillMaxWidth().height(54.dp).background(PhotoBrandShade))
+        }
+        TopPickBrand(Modifier.align(Alignment.TopEnd))
         CardCaption(text, eyebrowColor, Modifier.align(Alignment.BottomStart))
+    }
+}
+
+private val CaptionShade = Brush.verticalGradient(
+    .62f to Color.Transparent,
+    1f to Color(0x30210816),
+)
+
+private val LabelShadow = Shadow(Color(0x40200014), Offset(0f, 1f), 4f)
+private val PhotoBrandShade = Brush.verticalGradient(listOf(Color.Black.copy(.32f), Color.Transparent))
+
+@Composable
+private fun TopPickBrand(modifier: Modifier) {
+    Row(
+        modifier.padding(top = 9.dp, end = 11.dp).clearAndSetSemantics { },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+    ) {
+        Icon(painterResource(Res.drawable.ic_logo), null, Modifier.size(17.dp), tint = Color.White)
+        Text(
+            "AKMUSIC",
+            color = Color.White,
+            style = MaterialTheme.typography.titleMedium.copy(
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = with(LocalDensity.current) { 14.dp.toSp() },
+                lineHeight = with(LocalDensity.current) { 17.dp.toSp() },
+                letterSpacing = with(LocalDensity.current) { (-.15).dp.toSp() },
+                shadow = LabelShadow,
+            ),
+        )
     }
 }
 
@@ -368,11 +431,13 @@ private fun CardCaption(text: CardText, eyebrowColor: Color, modifier: Modifier)
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, bottom = 14.5.dp),
+            .padding(start = 20.dp, end = 18.dp, bottom = 18.dp),
     ) {
         Text(
             text = text.eyebrow,
-            style = MaterialTheme.typography.bodyMedium.copy(fontSize = (11 * scale).sp, lineHeight = (14 * scale).sp),
+            style = MaterialTheme.typography.bodyMedium.copy(
+                fontSize = (13.5f * scale).sp, lineHeight = (18 * scale).sp, shadow = LabelShadow,
+            ),
             color = eyebrowColor,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -380,9 +445,10 @@ private fun CardCaption(text: CardText, eyebrowColor: Color, modifier: Modifier)
         Text(
             text = text.title,
             style = MaterialTheme.typography.titleMedium.copy(
-                fontSize = (12.5f * scale).sp,
-                lineHeight = (15.5f * scale).sp,
-                letterSpacing = .22.sp,
+                fontSize = (16.5f * scale).sp,
+                lineHeight = (20 * scale).sp,
+                letterSpacing = .16.sp,
+                shadow = LabelShadow,
                 fontWeight = FontWeight.SemiBold,
             ),
             color = Color.White,
@@ -392,7 +458,9 @@ private fun CardCaption(text: CardText, eyebrowColor: Color, modifier: Modifier)
         if (text.subtitle.isNotBlank()) {
             Text(
                 text = text.subtitle,
-                style = MaterialTheme.typography.bodyMedium.copy(fontSize = (10.5f * scale).sp, lineHeight = (13 * scale).sp),
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontSize = (13.5f * scale).sp, lineHeight = (16.5f * scale).sp, shadow = LabelShadow,
+                ),
                 color = Color.White.copy(alpha = 0.86f),
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -658,7 +726,7 @@ private const val STATION_PERIOD_MS = 9_000
  * redraw of that one canvas and never a recomposition.
  */
 @Composable
-private fun loopPhase(periodMs: Int): State<Float> {
+internal fun loopPhase(periodMs: Int): State<Float> {
     val phase = remember { mutableFloatStateOf(0f) }
     val running = LocalArtworkMotion.current
     val scrolling = LocalArtworkScrolling.current
@@ -698,7 +766,7 @@ private fun loopPhase(periodMs: Int): State<Float> {
  */
 private val RetainedArt = Modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
 
-private fun wave(phase: Float, offset: Float): Float = sin(2f * PI.toFloat() * (phase + offset))
+internal fun wave(phase: Float, offset: Float = 0f): Float = sin(2f * PI.toFloat() * (phase + offset))
 
 /**
  * Whatever a canvas can work out once per size rather than once per frame —
@@ -718,9 +786,10 @@ private class SizeCache<T : Any>(private val build: (Size) -> T) {
 
 /** Outermost to innermost: where each arrow's tip rests, and its fold's two tones. */
 private val PersonalLayers = listOf(
-    Triple(1.00f, Color(0xFFD50934), Color(0xFFFA4846)),
-    Triple(0.78f, Color(0xFFF0471A), Color(0xFFF6452B)),
-    Triple(0.15f, Color(0xFFEF5D28), Color(0xFFF25030)),
+    Triple(1.00f, Color(0xFFBD0037), Color(0xFFF23B60)),
+    Triple(0.78f, Color(0xFFEA0537), Color(0xFFFA4254)),
+    Triple(0.46f, Color(0xFFED2829), Color(0xFFFF5E51)),
+    Triple(0.20f, Color(0xFFF46B39), Color(0xFFFF8A59)),
 )
 
 private class PersonalBrushes(val background: Brush, val layers: List<Brush>)
@@ -737,15 +806,15 @@ private fun PersonalStationArt(modifier: Modifier) {
     val brushes = remember {
         SizeCache { size ->
             PersonalBrushes(
-                background = Brush.linearGradient(
-                    colors = listOf(Color(0xFFE10238), Color(0xFFEE478E), Color(0xFFFF4D48)),
-                    start = Offset(0f, size.height * .3f), end = Offset(size.width, size.height),
+                background = Brush.radialGradient(
+                    0f to Color(0xFFF65FA4), .45f to Color(0xFFE80E41), 1f to Color(0xFFFF5146),
+                    center = Offset(size.width * .42f, size.height * .10f), radius = size.height * .91f,
                 ),
                 // Each fold's shading runs to where its tip rests; the tip's
                 // swing is small enough that the shading needn't chase it.
                 layers = PersonalLayers.map { (rest, deep, light) ->
-                    Brush.linearGradient(listOf(deep, light, Color(0xFFFF4D47)), start = Offset.Zero,
-                        end = Offset(size.width * rest * .09f, size.height))
+                    Brush.linearGradient(0f to deep, .52f to light, 1f to Color(0xFFFF5045),
+                        start = Offset.Zero, end = Offset(size.width * rest * .32f, size.height))
                 },
             )
         }
@@ -757,7 +826,7 @@ private fun PersonalStationArt(modifier: Modifier) {
         drawRect(cached.background)
         PersonalLayers.forEachIndexed { index, (rest, _, _) ->
             // The outer arrow is pinned to the card's edge; the inner ones swing.
-            val tip = if (index == 0) rest else rest + 0.025f * wave(phase, index * 0.19f)
+            val tip = if (index == 0) rest else rest + 0.055f * wave(phase, index * 0.13f)
             path.reset()
             path.moveTo(0f, 0f)
             path.lineTo(w * tip, h / 2f)
@@ -796,7 +865,7 @@ private fun DiscoveryStationArt(modifier: Modifier) {
             fun shards(edgeY: Float, colors: List<Color>) = (0 until DiscoveryEdges.lastIndex).map { i ->
                 val mid = size.width * (DiscoveryEdges[i] + DiscoveryEdges[i + 1]) / 2f
                 val base = colors[i % colors.size]
-                Brush.linearGradient(listOf(lerp(base, Color.White, 0.10f), base), start = apex, end = Offset(mid, edgeY))
+                Brush.linearGradient(listOf(lerp(base, Color.White, .22f), base), start = apex, end = Offset(mid, edgeY))
             }
             DiscoveryBrushes(
                 background = Brush.linearGradient(
@@ -807,9 +876,9 @@ private fun DiscoveryStationArt(modifier: Modifier) {
                 top = shards(0f, DiscoveryTopColors),
                 bottom = shards(size.height, DiscoveryBottomColors),
                 arrow = Brush.horizontalGradient(
-                    0f to Color(0xFF502798),
-                    0.55f to Color(0xFF421C88),
-                    1f to Color(0xFF4A2292),
+                    0f to Color(0xFF6C3BDA),
+                    0.55f to Color(0xFF492590),
+                    1f to Color(0xFF8437DF),
                 ),
             )
         }
@@ -1648,57 +1717,71 @@ private fun MoodTile(mood: TopPickMood, onClick: (TopPickMood, String) -> Unit, 
 
 private class CollagePalette(val top: Color, val bottom: Color, val eyebrow: Color)
 
-/** Vivid backdrops, one per artist and the same one every day. */
+private val ArchivePalette = CollagePalette(Color(0xFF424725), Color(0xFFABB351), Color(0xFFFAFFBE))
+
 private val CollagePalettes = listOf(
-    CollagePalette(Color(0xFF8F3F00), Color(0xFFFF6A0F), Color(0xFFFFC48A)),
-    CollagePalette(Color(0xFF2D8A20), Color(0xFF4FD22C), Color(0xFFCBFFA3)),
-    CollagePalette(Color(0xFF173E9E), Color(0xFF2F7BFF), Color(0xFFC0D8FF)),
-    CollagePalette(Color(0xFF4A1E99), Color(0xFF8A4BFF), Color(0xFFDCC8FF)),
-    CollagePalette(Color(0xFF0B6E6E), Color(0xFF14B8A6), Color(0xFFB5FFF3)),
-    CollagePalette(Color(0xFF8E1426), Color(0xFFF0364F), Color(0xFFFFC4CC)),
+    CollagePalette(Color(0xFF423024), Color(0xFFAC7D5D), Color(0xFFFFD9BA)),
+    ArchivePalette,
+    CollagePalette(Color(0xFF1B2C47), Color(0xFF5578AD), Color(0xFFD5E6FF)),
+    CollagePalette(Color(0xFF37223E), Color(0xFF925679), Color(0xFFFFDAEB)),
+    CollagePalette(Color(0xFF103836), Color(0xFF469485), Color(0xFFCDFFF2)),
 )
 
-private fun collagePalette(name: String): CollagePalette = CollagePalettes[abs(name.hashCode()) % CollagePalettes.size]
+private fun collagePalette(name: String): CollagePalette = CollagePalettes[name.hashCode().mod(CollagePalettes.size)]
 
 /**
  * The artist in a large circle, with up to two related artists in smaller
  * ones beneath it, on a colour that brightens toward the caption.
  *
- * Still, unlike the single-artist photo card: an artist's clip is shot for a
- * full portrait frame, and cut down to a circle among other faces it reads as
- * a small moving tile rather than the artist.
+ * Archive keeps each square sleeve intact inside its disc. Artist portraits
+ * fill the same circles edge to edge.
  */
 @Composable
 private fun ArtistCollageArt(
     images: List<String>,
     palette: CollagePalette,
     modifier: Modifier,
+    albums: Boolean = false,
 ) {
+    val phase by loopPhase(11_000)
     BoxWithConstraints(
         modifier.background(Brush.verticalGradient(listOf(palette.top, palette.bottom))),
     ) {
         val w = maxWidth
         val h = maxHeight
         // Centre x, centre y (as shares of the card) and diameter (of its width).
-        val slots = when (images.size) {
+        val slots = when (if (albums) 3 else images.size) {
             0 -> emptyList()
             1 -> listOf(Triple(0.5f, 0.34f, 0.66f))
             2 -> listOf(Triple(0.40f, 0.28f, 0.60f), Triple(0.72f, 0.52f, 0.36f))
             else -> listOf(Triple(0.37f, 0.257f, 0.594f), Triple(0.76f, 0.48f, 0.333f), Triple(0.457f, 0.608f, 0.29f))
         }
-        slots.zip(images).forEach { (slot, url) ->
+        slots.forEachIndexed { index, slot ->
+            val url = images.getOrNull(index)
             val (cx, cy, d) = slot
             val diameter = w * d
             val circle = Modifier
                 .offset(x = w * cx - diameter / 2, y = h * cy - diameter / 2)
                 .size(diameter)
+                .graphicsLayer {
+                    translationY = 3.dp.toPx() * wave(phase, index * .33f)
+                    translationX = 2.dp.toPx() * wave(phase, .25f + index * .33f)
+                }
                 .clip(CircleShape)
-            AsyncImage(
-                model = url.croppedAt(if (d > 0.5f) HEADER_ART_PX else CARD_ART_PX).whenArtworkReady(),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = circle.background(Color.Black.copy(alpha = 0.18f)),
-            )
+            Box(circle.background(Color.Black.copy(.18f)), contentAlignment = Alignment.Center) {
+                if (albums) ArchiveDisc(index)
+                val source = url.croppedAt(if (d > 0.5f) HEADER_ART_PX else CARD_ART_PX).whenArtworkReady()
+                var loaded by remember(source) { mutableStateOf(false) }
+                if (source != null) AsyncImage(
+                    model = source,
+                    onSuccess = { loaded = true },
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = if (albums) Modifier.size(diameter * .58f).graphicsLayer {
+                        shadowElevation = if (loaded) 2.dp.toPx() else 0f
+                    } else Modifier.fillMaxSize(),
+                )
+            }
         }
     }
 }

@@ -216,9 +216,10 @@ fun HomeScreen(
     val chipFeed = selectedChip != null
     val orderedPicks = remember(topPicks) {
         topPicks?.sortedBy {
-            when (it.kind) {
-                TopPickKind.PERSONAL_STATION -> 0
-                TopPickKind.MOOD -> 1
+            when {
+                it.kind.mixTitle != null -> -1
+                it.kind == TopPickKind.PERSONAL_STATION -> 0
+                it.kind == TopPickKind.MOOD -> 1
                 else -> 2
             }
         }

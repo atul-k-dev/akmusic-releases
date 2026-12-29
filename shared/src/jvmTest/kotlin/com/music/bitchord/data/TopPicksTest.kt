@@ -1,6 +1,11 @@
 package com.music.bitchord.data
 
 import com.music.bitchord.data.model.ArtistRef
+import com.music.bitchord.data.innertube.InnertubeParser
+import kotlinx.serialization.json.Json
+import com.music.bitchord.data.model.HomeShelf
+import com.music.bitchord.data.model.KeyedMix
+import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.TopPick
 import com.music.bitchord.data.model.TopPickKind
@@ -10,6 +15,79 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class TopPicksTest {
+
+    private fun mix(key: String, id: String?, title: String = key) =
+        KeyedMix(ShelfItem(title, "Artists", null, null, id), key)
+
+    @Test
+    fun radioPlaylistActionsArePlayableButTrackContextsAreNotMixes() {
+        val response = Json.parseToJsonElement("""
+            [
+              {"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"Replay Mix"}]},
+                "navigationEndpoint":{"watchPlaylistEndpoint":{"playlistId":"RDTMAK4"}}}},
+              {"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"Song"}]},
+                "navigationEndpoint":{"watchEndpoint":{"playlistId":"RDTMAK4","videoId":"track"}}}}
+            ]
+        """)
+        val items = InnertubeParser.parseTwoRowItemsDeep(response)
+        assertEquals(listOf("VLRDTMAK4", null), items.map { it.browseId })
+        assertEquals("track", items.last().videoId)
+    }
+
+    @Test
+    fun radioLeadsWithSixInOrderUsingLocalizedTitlesAndPlaylistTargets() {
+        val cards = TopPicks.radioPicks(
+            listOf(
+                mix("Chill Supermix", "VLRDTMAKother"),
+                mix("Replay Mix", "VLRDTMAK4"),
+                mix(" discover MIX  ", "RDTMAK2", "Découvertes"),
+                mix("New Release Mix", "VLRDTMAK3"),
+                mix("Archive Mix", "VLRDTMAK5"),
+                mix("My Supermix", "VLRDTMAK1"),
+                mix("My Supermix", "VLRDTMAKsecond"),
+                mix("Mes favoris", "VLLM"),
+            ),
+        )
+        assertEquals(
+            listOf("My Supermix", "Découvertes", "New Release Mix", "Replay Mix", "Archive Mix", "Mes favoris"),
+            cards.map { it.title },
+        )
+        assertEquals((1..5).map { "RDTMAK$it" } + "LM", cards.map { it.watch?.playlistId })
+        val stored = TopPicks.Stored("listener", "slot", cards)
+        assertEquals(stored, TopPicks.decode(TopPicks.encode(stored)))
+    }
+
+    @Test
+    fun cachedRadioIsOnlyForSignedInUsersAndAnOldStationRowNeedsRebuilding() {
+        val guest = TopPicks.Stored(null, "slot", listOf(TopPick(TopPickKind.PERSONAL_STATION)))
+        val old = guest.copy(listener = "one", picks = guest.picks + TopPick(TopPickKind.NEW_RELEASE_MIX))
+        val current = old.copy(picks = TopPicks.radioPicks(emptyList()) + TopPick(TopPickKind.MOOD))
+        assertTrue(guest.matchesLayout(signedIn = false))
+        assertTrue(!guest.matchesLayout(signedIn = true))
+        assertTrue(!old.matchesLayout(signedIn = true))
+        assertTrue(current.matchesLayout(signedIn = true))
+        assertTrue(!current.matchesLayout(signedIn = false))
+        assertTrue(!current.copy(picks = current.picks.reversed()).matchesLayout(signedIn = true))
+    }
+
+    @Test
+    fun incompleteRadioUsesHomeThenSameListenerCacheWithoutMistakingMoodMixesForStations() {
+        val old = TopPicks.radioPicks(listOf(mix("Replay Mix", "VLRDTMAKcached")))
+        val home = HomeShelf("Mixes", listOf(
+            mix("My Supermix", "VLRDTMAKhome").item,
+            mix("Discover Mix", "VLRDTMAKold").item,
+            mix("Archive Mix", "VLunrelated").item,
+        ))
+        val cards = TopPicks.radioPicks(
+            listOf(mix("Discover Mix", "VLRDTMAKfresh"), mix("Archive Mix", null), mix("Workout Supermix", "VLother")),
+            listOf(home),
+            old,
+        )
+        assertEquals(listOf("RDTMAKhome", "RDTMAKfresh", null, "RDTMAKcached", null, "LM"),
+            cards.map { it.watch?.playlistId })
+        assertEquals(TopPickKind.radioMixes, cards.map { it.kind })
+        assertEquals("Liked Music", cards.last().title)
+    }
 
     private fun song(title: String, artist: ArtistRef, id: String = "v-$title") = Song(
         videoId = id,

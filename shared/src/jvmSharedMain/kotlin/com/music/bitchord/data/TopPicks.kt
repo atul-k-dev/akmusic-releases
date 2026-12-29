@@ -4,6 +4,7 @@ import com.music.bitchord.data.DebugLog as Log
 import com.music.bitchord.data.model.ArtistPage
 import com.music.bitchord.data.model.ArtistRef
 import com.music.bitchord.data.model.HomeShelf
+import com.music.bitchord.data.model.KeyedMix
 import com.music.bitchord.data.model.ShelfItem
 import com.music.bitchord.data.model.Song
 import com.music.bitchord.data.model.TopPick
@@ -33,12 +34,10 @@ import kotlin.random.Random
  *  - the three top artists' landing pages (one request each, in parallel)
  *    supply the latest release, the artist photos, related artists, and the
  *    header's Mix and Shuffle queues;
- *  - My Supermix, Discover Mix and New Release Mix come off Home's Mixed for
- *    you shelf when it is already loaded, or the Mixed for you page if not;
+ *  - signed-in listeners get the same six named mixes as Radio first;
  *  - a mood is a fixed category id, so it costs nothing until tapped.
  *
- * A card with nothing behind it is left out rather than filled with a
- * placeholder. Queues are fetched only on tap.
+ * Queues are fetched only on tap.
  */
 object TopPicks {
 
@@ -111,18 +110,16 @@ object TopPicks {
      * they did before.
      */
     suspend fun build(
-        homeShelves: List<HomeShelf>,
         local: LocalTaste,
+        radio: List<TopPick> = emptyList(),
         now: LocalDateTime = LocalDateTime.now(),
         affinity: Map<String, Double> = emptyMap(),
         recent: List<String> = emptyList(),
         random: Random = Random.Default,
         profile: RecommendationProfile = RecommendationProfile(),
     ): Build = coroutineScope {
-        val historyAsync = async { YtMusicRepository.recentHistory().getOrNull().orEmpty() }
-        val mixesAsync = async { findMixes(homeShelves) }
-
-        val history = historyAsync.await().filter { profile.seedAllowed(it.videoId) && !it.isPodcast }
+        val history = YtMusicRepository.recentHistory().getOrNull().orEmpty()
+            .filter { profile.seedAllowed(it.videoId) && !it.isPodcast }
         // Learn first, then rank against what was learned, so today's listening
         // moves the row even on a build where the history request came back
         // empty (signed out, or offline with only the local chart).
@@ -152,11 +149,9 @@ object TopPicks {
         // YouTube's channel art: the artists themselves, and the people their
         // fans also play. Looked up together, a few at a time.
         val photos = applePhotos(artists)
-        val mixes = mixesAsync.await()
-        Log.d(TAG, "topPicks: history=${history.size} artists=${artists.map { it.name }} mixes=${mixes.keys}")
+        Log.d(TAG, "topPicks: history=${history.size} artists=${artists.map { it.name }} mixes=${radio.size}")
 
-        // The first card is always the new release when there is one, as on
-        // Apple Music; the rest come in a different order every build. A
+        // After Radio the first editorial card is the latest release. A
         // release the previous row already carried is passed over for the next
         // best when there is one, so the lead doesn't sit still for days.
         val shownPicks = recent.filter { it.startsWith(PICK_PREFIX) }.toSet()
@@ -165,27 +160,23 @@ object TopPicks {
         // as one of the artist cards, or a single name owns half the row.
         val rest = onePerArtist(
             cards = listOf(
-                personalStation(mixes, history, local),
+                if (radio.isEmpty()) personalStation(history, local) else null,
                 moodPick(now, local, random),
                 artists.getOrNull(0)?.let { andSimilar(it, photos) },
                 artists.getOrNull(1)?.let { featured(it, photos) },
-                mixes[Mix.NEW_RELEASE]?.let { mix ->
-                    TopPick(
-                        kind = TopPickKind.NEW_RELEASE_MIX,
-                        title = mix.title,
-                        subtitle = mix.subtitle,
-                        images = listOfNotNull(mix.thumbnailUrl),
-                        watch = mix.watchTarget(),
-                    )
-                },
                 artists.getOrNull(2)?.let { andSimilar(it, photos) },
-                discoveryStation(mixes, artists, history),
+                if (radio.isEmpty()) discoveryStation(artists, history) else null,
             ),
             preUsed = lead?.artistName?.let(::normalizedArtistName)?.let { setOf(it) }.orEmpty(),
         ).shuffled(random)
         val picks = listOfNotNull(lead) + rest
+        val archiveArt = history.asReversed().asSequence().mapNotNull { it.thumbnailUrl }
+            .filter { it.isNotBlank() }.distinct().take(3).toList()
         Build(
-            picks = picks,
+            picks = radio.map {
+                if (it.kind == TopPickKind.ARCHIVE_MIX && archiveArt.isNotEmpty()) it.copy(images = archiveArt)
+                else it
+            } + picks,
             affinity = learned,
             recent = recentAfter(picks, picked, recent),
         )
@@ -262,11 +253,32 @@ object TopPicks {
     /** Only generated queues go through the personalizer. Album pages keep their track order. */
     suspend fun queue(pick: TopPick, profile: RecommendationProfile = RecommendationProfile()): Result<List<Song>> {
         if (pick.kind == TopPickKind.MOOD) return moodQueue(pick).map { profile.rank(it) }
+        if (pick.kind.mixTitle != null) return radioQueue(pick, profile)
         val target = pick.watch ?: return Result.failure(IllegalStateException("no queue behind ${pick.kind}"))
         if (pick.kind == TopPickKind.PERSONAL_STATION || pick.kind == TopPickKind.DISCOVERY_STATION) {
             return freshStation(pick, target, profile)
         }
         return YtMusicRepository.watchQueue(target).map { profile.rank(it) }
+    }
+
+    private suspend fun radioQueue(pick: TopPick, profile: RecommendationProfile): Result<List<Song>> {
+        // LM is an account library playlist. A watch radio could include unliked tracks.
+        if (pick.kind == TopPickKind.LIKED_MUSIC) {
+            return YtMusicRepository.browseSongs(YtMusicRepository.LIKED_MUSIC).map { page ->
+                page.songs.filter { profile.allows(it.videoId) && !it.isPodcast }
+            }
+        }
+        // A partial or offline refresh may know a mix's name before it has its ID.
+        val watch = pick.watch ?: YtMusicRepository.mixedForYouKeyed().getOrNull()?.let { mixes ->
+            radioPicks(mixes).first { it.kind == pick.kind }.watch
+        }
+        if (watch == null) return Result.failure(IllegalStateException("No playlist available for ${pick.kind}"))
+        val queue = YtMusicRepository.watchQueue(watch).getOrNull()
+        if (!queue.isNullOrEmpty()) return Result.success(profile.rank(queue))
+        // Some playlists have a track list but no watch queue. Stay on this mix.
+        return YtMusicRepository.browseSongs("VL${watch.playlistId}").map { page ->
+            profile.rank(page.songs.filterNot { it.isPodcast || it.isVideo })
+        }
     }
 
     private suspend fun freshStation(
@@ -393,14 +405,9 @@ object TopPicks {
         )
     }
 
-    private fun personalStation(mixes: Map<Mix, ShelfItem>, history: List<Song>, local: LocalTaste): TopPick? {
-        val watch = mixes[Mix.SUPERMIX]?.watchTarget()
-            // No Supermix (signed out, or a feed without one): a radio off the
-            // track the listener plays most, which is the same idea built by hand.
-            ?: (local.songs.firstOrNull() ?: history.firstOrNull())?.let { song ->
-                WatchTarget(playlistId = "RDAMVM${song.videoId}", videoId = song.videoId)
-            }
-            ?: return null
+    private fun personalStation(history: List<Song>, local: LocalTaste): TopPick? {
+        val song = local.songs.firstOrNull() ?: history.firstOrNull() ?: return null
+        val watch = WatchTarget(playlistId = "RDAMVM${song.videoId}", videoId = song.videoId)
         return TopPick(kind = TopPickKind.PERSONAL_STATION, watch = watch)
     }
 
@@ -446,13 +453,9 @@ object TopPicks {
     }
 
     private fun discoveryStation(
-        mixes: Map<Mix, ShelfItem>,
         artists: List<ArtistCard>,
         history: List<Song>,
     ): TopPick? {
-        mixes[Mix.DISCOVER]?.watchTarget()?.let { watch ->
-            return TopPick(kind = TopPickKind.DISCOVERY_STATION, watch = watch)
-        }
         // No Discover Mix: the top artist's Mix with everything already heard
         // filtered out at play time — see [queue].
         val seed = artists.firstOrNull() ?: return null
@@ -574,39 +577,41 @@ object TopPicks {
 
     // ---- Mixes --------------------------------------------------------------
 
-    private enum class Mix { SUPERMIX, DISCOVER, NEW_RELEASE }
-
-    /**
-     * The account's mixes. All of them are `RDTMAK…` playlists, so the id says
-     * "a mix" but not which; the title does, in English. In another interface
-     * language only the Supermix is placed, as the lead mix, which is where
-     * YouTube puts it.
-     */
-    private suspend fun findMixes(homeShelves: List<HomeShelf>): Map<Mix, ShelfItem> {
-        val onHome = homeShelves.flatMap { it.items }.filter { it.isMix() }
-        val mixes = onHome.takeIf { it.isNotEmpty() }
-            ?: YtMusicRepository.mixedForYou().getOrNull().orEmpty().filter { it.isMix() }
-        if (mixes.isEmpty()) return emptyMap()
-        val found = mutableMapOf<Mix, ShelfItem>()
-        mixes.forEach { item ->
-            val title = item.title.lowercase(Locale.ROOT)
-            val kind = when {
-                "supermix" in title -> Mix.SUPERMIX
-                "discover" in title -> Mix.DISCOVER
-                "new release" in title -> Mix.NEW_RELEASE
-                else -> null
-            }
-            if (kind != null) found.putIfAbsent(kind, item)
+    /** Only pass cached cards from the same profile. A partial Home shelf is never authoritative. */
+    fun radioPicks(
+        mixes: List<KeyedMix>,
+        home: List<HomeShelf> = emptyList(),
+        previous: List<TopPick> = emptyList(),
+    ): List<TopPick> {
+        val found = mutableMapOf<TopPickKind, ShelfItem>()
+        fun add(item: ShelfItem, key: String) {
+            if (item.browseId?.removePrefix("VL").isNullOrBlank()) return
+            val kind = TopPickKind.radioMix(key, item.browseId) ?: return
+            found.putIfAbsent(kind, item)
         }
-        if (found.isEmpty()) found[Mix.SUPERMIX] = mixes.first()
-        return found
+        mixes.forEach { add(it.item, it.englishTitle) }
+        home.forEach { shelf ->
+            shelf.items.forEach { item ->
+                val id = item.browseId?.removePrefix("VL")
+                if (id == "LM" || id?.startsWith("RDTMAK") == true) add(item, item.title)
+            }
+        }
+        return TopPickKind.radioMixes.map { kind ->
+            val old = previous.firstOrNull { it.kind == kind }
+            val item = found[kind] ?: return@map old ?: TopPick(
+                kind = kind,
+                title = requireNotNull(kind.mixTitle),
+                watch = if (kind == TopPickKind.LIKED_MUSIC) WatchTarget("LM") else null,
+            )
+            TopPick(
+                kind = kind,
+                title = item.title.trim().ifBlank { requireNotNull(kind.mixTitle) },
+                subtitle = item.subtitle,
+                images = old?.images.orEmpty(),
+                watch = WatchTarget(requireNotNull(item.browseId).removePrefix("VL")),
+            )
+        }
     }
-
-    private fun ShelfItem.isMix(): Boolean =
-        browseId?.removePrefix("VL")?.startsWith("RDTMAK") == true
-
-    private fun ShelfItem.watchTarget(): WatchTarget? =
-        browseId?.removePrefix("VL")?.let { WatchTarget(playlistId = it) }
 
     // ---- Moods --------------------------------------------------------------
 
@@ -715,7 +720,7 @@ object TopPicks {
 
     // ---- Storage ------------------------------------------------------------
 
-    /** A day's row as stored on disk, so Home can paint it before any request. */
+    /** An hour's row as stored on disk, so Home can paint it before any request. */
     @Serializable
     data class Stored(
         val listener: String?,
@@ -728,7 +733,14 @@ object TopPicks {
         val affinity: Map<String, Double> = emptyMap(),
         /** Artists and picks the last rows carried, so the next one rotates — see [recentAfter]. */
         val recent: List<String> = emptyList(),
-    )
+    ) {
+        /** Rows from before Radio was pinned can still supply taste and photos. */
+        fun matchesLayout(signedIn: Boolean): Boolean = if (signedIn) {
+            picks.take(TopPickKind.radioMixes.size).map { it.kind } == TopPickKind.radioMixes
+        } else {
+            picks.none { it.kind.mixTitle != null }
+        }
+    }
 
     private val json = Json { ignoreUnknownKeys = true }
 

@@ -6,7 +6,8 @@ YouTube Music supplies Home shelves and radio candidates. The native app scores 
 
 - **Picked for you** appears when Home has at least 16 distinct eligible list tracks and a song like or artist signal is available. The app redistributes up to 12 of these tracks and keeps the remaining tracks under their original headings. Recents retains its original order.
 - **Don’t recommend this song** works without signing in. The same menu offers **Allow this song again**. Open the song from search to undo a hide after the menu closes. This preference is independent of a YouTube dislike. Both must be cleared for the song to qualify.
-- Personal and Discovery stations choose up to three eligible seeds from recent history and local favourites. Discovery can return a short list if filtering removes most of the mix. When nothing qualifies the player keeps the current queue.
+- Signed-in **Top Picks for You** starts with My Supermix, Discover Mix, New Release Mix, Replay Mix, Archive Mix and Liked Music. Artist, mood and release recommendations follow. Radio and Home use the same playlist identities. The app retries missing IDs on tap and preserves current playback if the account has no matching mix.
+- Signed-out Personal and Discovery stations choose up to three eligible seeds from recent history and local favourites. Discovery can return a short list if filtering removes most of the mix. When nothing qualifies the player keeps the current queue.
 - Radio and autoplay rank new candidates before applying existing recording and artist limits. A quick forward skip can change the next automatic suggestion. Active crossfades, shuffle, repeat, drag, queue undo and shared parties guard against unsafe live edits. A manual queue entry, an album sequence or the currently playing song never moves as a result of this live update.
 
 ## Scoring and storage

@@ -3813,7 +3813,7 @@ private fun BitChordApp(
                                     onMoodClick = playMood.takeUnless { hideHomeMoods },
                                     onMoodsShowAll = { navigator.push(AppRoute.Moods) },
                                     // Nothing on Home is seen while the greeting covers it.
-                                    artworkMotion = artworkMotion && activePage,
+                                    artworkMotion = artworkMotion && activePage && !reducePlayerMotion,
                                     homeLayout = homeLayout,
                                     onTopPickLongPress = { pick ->
                                         pick.browseId?.let { browseId ->

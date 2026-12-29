@@ -20,6 +20,7 @@ import com.music.bitchord.data.TopPicks
 import com.music.bitchord.data.AppleArtistPhotos
 import com.music.bitchord.data.model.ArtistRef
 import com.music.bitchord.data.model.TopPick
+import com.music.bitchord.data.model.TopPickKind
 import com.music.bitchord.data.stats.ListeningStats
 import com.music.bitchord.data.Recommendations
 import com.music.bitchord.data.RecommendationProfile
@@ -1859,14 +1860,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (!mixesRequested || mixesRequestedFor != listenerKey()) loadMixes()
     }
 
-    private suspend fun fetchMixes(identity: String?) {
+    private suspend fun fetchMixes(identity: String?, background: Boolean = false): List<KeyedMix> {
         val state: UiState<List<KeyedMix>> = YtMusicRepository.mixedForYouKeyed().fold(
             onSuccess = { UiState.Success(it) },
             onFailure = { UiState.Error(it.friendly()) },
         )
         // A switch while this was in flight has already asked for the new
         // listener's; this answer is for someone who is no longer here.
-        if (identity == listenerKey()) _mixes.value = state
+        if (identity != listenerKey() || !_signedIn.value) return emptyList()
+        if (state is UiState.Success) {
+            mixesRequested = true
+            mixesRequestedFor = identity
+            _mixes.value = state
+            return state.data
+        }
+        // A background Home refresh shouldn't replace an open Radio page with an error.
+        if (!background) _mixes.value = state
+        return emptyList()
     }
 
     private suspend fun fetchExplore() {
@@ -2010,26 +2020,43 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun loadTopPicks(identity: String?, rebuild: Boolean) {
         topPicksJob?.cancel()
+        val signedIn = _signedIn.value
         val file = File(getApplication<Application>().filesDir, TOP_PICKS_FILE)
         val slot = topPicksSlot()
         topPicksJob = viewModelScope.launch {
             val stored = withContext(Dispatchers.IO) {
                 runCatching { file.takeIf { it.exists() }?.readText() }.getOrNull()?.let(TopPicks::decode)
             }?.takeIf { it.listener == identity && it.picks.isNotEmpty() }
+            if (identity != listenerKey() || signedIn != _signedIn.value) return@launch
             stored?.let { AppleArtistPhotos.seed(it.photos) }
-            if (stored != null) {
-                _topPicks.value = stored.picks
+            val cached = stored?.takeIf { it.matchesLayout(signedIn) }?.picks
+            if (cached != null) {
+                _topPicks.value = cached
                 topPicksSlotShown = stored.day
             } else if (!rebuild) {
                 _topPicks.value = null
             }
-            if (!rebuild && stored?.day == slot) {
+            if (!rebuild && cached != null && stored.day == slot &&
+                cached.none { it.kind.mixTitle != null && it.watch == null }
+            ) {
                 _topPicksLoading.value = false
                 return@launch
             }
             _topPicksLoading.value = _topPicks.value == null
-            val built = buildTopPicks(stored)
-            if (identity != listenerKey()) return@launch
+            val radio = if (signedIn) {
+                val mixes = fetchMixes(identity, background = true)
+                if (identity != listenerKey() || !_signedIn.value) return@launch
+                val home = (_home.value as? UiState.Success)?.data.orEmpty()
+                TopPicks.radioPicks(mixes, home, cached.orEmpty())
+            } else emptyList()
+            // Artist lookups can take much longer than Radio. Publish the playable
+            // mixes immediately and leave any existing editorial cards in place.
+            if (radio.isNotEmpty()) {
+                _topPicks.value = radio + cached.orEmpty().drop(radio.size)
+                _topPicksLoading.value = false
+            }
+            val built = buildTopPicks(stored, radio)
+            if (identity != listenerKey() || signedIn != _signedIn.value) return@launch
             _topPicksLoading.value = false
             if (built == null || built.picks.isEmpty()) {
                 if (_topPicks.value == null) _topPicks.value = emptyList()
@@ -2074,15 +2101,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun topPicksSlot(now: LocalDateTime = LocalDateTime.now()): String =
         "${now.toLocalDate()}T%02d".format(now.hour)
 
-    private suspend fun buildTopPicks(stored: TopPicks.Stored?): TopPicks.Build? {
-        // Home's first page may already hold the account's mixes; give it a
-        // moment to land so the builder reads them off it instead of asking.
-        val shelves = withTimeoutOrNull(8_000L) { _home.first { it !is UiState.Loading } }
-            .let { (it as? UiState.Success)?.data.orEmpty() }
+    private suspend fun buildTopPicks(stored: TopPicks.Stored?, radio: List<TopPick>): TopPicks.Build? {
         return try {
             val profile = Recommendations.profile()
             TopPicks.build(
-                homeShelves = shelves,
+                radio = radio,
                 local = localTaste(profile),
                 profile = profile,
                 // What the last row learned and showed: taste reinforced, and
@@ -4171,6 +4194,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun clearListenerState(restoreCached: Boolean = false) {
         _account.value = null
+        mixesRequested = false
+        mixesRequestedFor = null
+        _mixes.value = UiState.Loading
         likedSyncJob?.cancel()
         LikeState.clear()
         _playlistsLoading.value = false

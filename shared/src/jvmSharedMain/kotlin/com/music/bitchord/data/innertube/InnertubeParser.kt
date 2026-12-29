@@ -1775,7 +1775,13 @@ object InnertubeParser {
         // the actual video id, not a real browsable page.
         val videoId = endpoint.o("watchEndpoint").s("videoId")
             ?: browseId?.takeIf { it.startsWith("MPED") }?.removePrefix("MPED")
-        val resolvedBrowseId = browseId?.takeUnless { it.startsWith("MPED") }
+        // Radio tiles can point straight at a playlist instead of a browse page.
+        // A track's watch endpoint may also include its parent playlist.
+        val resolvedBrowseId = if (browseId == null && videoId == null) {
+            renderer.playlistIdFromPlayAction()
+                ?.takeIf { it.startsWith("RDTMAK") || it == "LM" }
+                ?.let { "VL$it" }
+        } else browseId?.takeUnless { it.startsWith("MPED") }
         val thumbnails = renderer.o("thumbnailRenderer").o("musicThumbnailRenderer")
             .o("thumbnail").a("thumbnails")
         val subtitle = renderer.o("subtitle").runs()

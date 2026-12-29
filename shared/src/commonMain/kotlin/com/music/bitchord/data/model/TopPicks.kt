@@ -20,11 +20,11 @@ data class WatchTarget(
  * Each kind has its own artwork treatment and its own line above the title.
  */
 @Serializable
-enum class TopPickKind {
+enum class TopPickKind(val mixTitle: String? = null) {
     /** The newest single or album from one of the listener's top artists. Opens the release. */
     LATEST_RELEASE,
 
-    /** The account's own station — YouTube's My Supermix. */
+    /** A personal station seeded from local listening when signed out. */
     PERSONAL_STATION,
 
     /** A mood station, chosen for the time of day. */
@@ -36,11 +36,26 @@ enum class TopPickKind {
     /** One artist on their own, their catalogue shuffled. */
     FEATURED_ARTIST,
 
-    /** YouTube's New Release Mix, billed by the artists in it. */
-    NEW_RELEASE_MIX,
-
-    /** Music the listener hasn't played yet — YouTube's Discover Mix. */
+    /** An artist radio filtered for unheard music when signed out. */
     DISCOVERY_STATION,
+
+    // The signed-in Radio tiles and the leading Home cards share this order.
+    MY_SUPERMIX("My Supermix"),
+    DISCOVER_MIX("Discover Mix"),
+    NEW_RELEASE_MIX("New Release Mix"),
+    REPLAY_MIX("Replay Mix"),
+    ARCHIVE_MIX("Archive Mix"),
+    LIKED_MUSIC("Liked Music");
+
+    companion object {
+        val radioMixes = entries.filter { it.mixTitle != null }
+
+        fun radioMix(englishTitle: String, browseId: String?): TopPickKind? {
+            if (browseId?.removePrefix("VL") == "LM") return LIKED_MUSIC
+            val key = englishTitle.trim()
+            return radioMixes.firstOrNull { it.mixTitle.equals(key, ignoreCase = true) }
+        }
+    }
 }
 
 /**

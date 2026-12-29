@@ -33,6 +33,7 @@ import com.music.bitchord.data.model.HEADER_ART_PX
 import com.music.bitchord.data.model.CARD_ART_PX
 import com.music.bitchord.data.model.KeyedMix
 import com.music.bitchord.data.model.ShelfItem
+import com.music.bitchord.data.model.TopPickKind
 import com.music.bitchord.data.model.UiState
 import com.music.bitchord.data.model.artworkAt
 import com.music.bitchord.sharedui.resources.Res
@@ -297,7 +298,7 @@ internal class MixSections(
  * Sorted by each card's English title, which says what kind of mix it is in
  * every language the app is shown in; the cards keep their own titles to show.
  *
- * - The named mixes ([SIGNATURE_MIXES]) become the tiles, in a fixed order.
+ * - The named mixes become the tiles in the same order as Home.
  * - A mood's mixes — "Feel Good Supermix", "Feel Good Mix 1", "Feel Good Mix
  *   2" — are gathered under the name in front of them, in the order the page
  *   first names each mood; the heading is worked out from the shown titles
@@ -318,11 +319,11 @@ internal fun groupMixes(mixes: List<KeyedMix>): MixSections {
     }
     unique.forEach { mix ->
         val key = mix.englishTitle.trim()
-        val rank = SIGNATURE_MIXES.indexOf(key.lowercase())
+        val station = TopPickKind.radioMix(key, mix.item.browseId)
         val supermix = MOOD_SUPERMIX.matchEntire(key)
         val numbered = NUMBERED_MIX.matchEntire(key)
         when {
-            rank >= 0 -> stations += rank to mix.item
+            station != null -> stations += station.ordinal to mix.item
             supermix != null -> addMood(supermix.groupValues[1], 0, mix.item)
             numbered != null && !numbered.groupValues[1].equals("My", ignoreCase = true) ->
                 addMood(numbered.groupValues[1], numbered.groupValues[2].toInt(), mix.item)
@@ -376,11 +377,6 @@ private fun moodHeading(
         ?: members.firstOrNull()?.second?.title?.trim()
         ?: englishName
 }
-
-/** The named mixes' English titles, lower-case, in the order the tiles show them. */
-private val SIGNATURE_MIXES = listOf(
-    "my supermix", "discover mix", "new release mix", "replay mix", "archive mix", "liked music",
-)
 
 /** "Feel Good Supermix" → "Feel Good". "My Supermix" is a tile, matched before this. */
 private val MOOD_SUPERMIX = Regex("""^(.+?)\s+supermix$""", RegexOption.IGNORE_CASE)
