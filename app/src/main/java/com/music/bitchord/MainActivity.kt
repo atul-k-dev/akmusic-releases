@@ -207,7 +207,11 @@ import com.music.bitchord.ui.navigation.AppRoute
 import com.music.bitchord.ui.screens.EqualizerPresetPage
 import com.music.bitchord.ui.screens.SettingsChoicePage
 import com.music.bitchord.ui.components.SpotifyImportAlert
-import com.music.bitchord.ui.screens.WearOsScreen
+import com.music.bitchord.ui.screens.UpdatesScreen
+import com.music.bitchord.ui.screens.ObserveUpdates
+import com.music.bitchord.ui.screens.ReleaseNotesDialog
+import com.music.bitchord.ui.screens.releaseDate
+import com.music.bitchord.data.ReleaseFeed
 import com.music.bitchord.ui.screens.DriveBackupScreen
 import com.music.bitchord.ui.screens.DriveDevicesScreen
 import com.music.bitchord.ui.screens.DriveBackupAlerts
@@ -958,27 +962,11 @@ private fun BitChordApp(
     val topPicks by viewModel.topPicks.collectWhenIdle(homeListState)
     val topPicksLoading by viewModel.topPicksLoading.collectWhenIdle(homeListState)
 
-    // The top bar's icon is the quiet, always-there nudge; this is the
-    // once-per-launch popup version of the same news. `updateDialogShown`
-    // rides out configuration changes on rememberSaveable so a rotation
-    // doesn't bring it back — only a fresh launch does.
-    var updateDialogShown by rememberSaveable { mutableStateOf(false) }
-    var showUpdateDialog by remember { mutableStateOf(false) }
+    ObserveUpdates()
+    var showUpdateDialog by rememberSaveable { mutableStateOf(false) }
     val updateAvailable by viewModel.updateAvailable.collectAsStateWithLifecycle()
-
-    /**
-     * The single gate both surfaces read, so the icon can't announce the update
-     * a beat before the popup does — they're one piece of news, and staggering
-     * them made the top bar look like it had caught something the app hadn't.
-     */
-    val updateNotice = updateAvailable
-
-    LaunchedEffect(updateNotice) {
-        if (updateNotice != null && !updateDialogShown) {
-            updateDialogShown = true
-            showUpdateDialog = true
-        }
-    }
+    val updates by ReleaseFeed.state.collectAsStateWithLifecycle()
+    val updateNotice = updateAvailable ?: updates.unread
     val query by viewModel.query.collectAsStateWithLifecycle()
     val results by viewModel.results.collectAsStateWithLifecycle()
     val exploreState by viewModel.explore.collectAsStateWithLifecycle()
@@ -3451,8 +3439,8 @@ private fun BitChordApp(
                                     onCleared = { navigator.pop() },
                                     contentPadding = listPadding,
                                 )
-                            } else if (pageRoute == AppRoute.WearOs) {
-                                WearOsScreen(contentPadding = listPadding)
+                            } else if (pageRoute == AppRoute.Updates) {
+                                UpdatesScreen(contentPadding = listPadding, onUpgrade = { showUpdateDialog = true })
                             } else if (pageRoute == AppRoute.Connect) {
                                 com.music.bitchord.ui.screens.ConnectScreen(contentPadding = listPadding)
                             } else if (pageRoute == AppRoute.DriveBackup) {
@@ -3522,7 +3510,7 @@ private fun BitChordApp(
                                     onTranslationLanguage = { showTranslationLanguage = true },
                                     onSources = { navigator.push(AppRoute.Sources) },
                                     onListenTogether = { navigator.push(AppRoute.ListenTogether) },
-                                    onWearOs = { navigator.push(AppRoute.WearOs) },
+                                    onUpdates = { navigator.push(AppRoute.Updates) },
                                     onConnect = { navigator.push(AppRoute.Connect) },
                                     onSpotifyCanvasAuth = { showSpotifyCanvasAuth = true },
                                     onAppLanguage = { showAppLanguage = true },
@@ -4193,7 +4181,7 @@ private fun BitChordApp(
                             AppRoute.AccountScrobbling -> stringResource(R.string.account_scrobbling)
                             AppRoute.Sources -> stringResource(R.string.sources)
                             AppRoute.ListenTogether -> stringResource(R.string.listen_together)
-                            AppRoute.WearOs -> stringResource(R.string.wear_os_page_title)
+                            AppRoute.Updates -> stringResource(R.string.akmusic_updates)
                             AppRoute.Connect -> stringResource(R.string.connect_to_pc)
                             AppRoute.DriveBackup -> stringResource(R.string.drive_backup_title)
                             AppRoute.DriveDevices -> stringResource(R.string.drive_devices_title)
@@ -4322,6 +4310,7 @@ private fun BitChordApp(
                                 updateNotice?.let { update ->
                                     UpdateAvailableAction(
                                         version = update.version,
+                                        notesOnly = updateAvailable == null,
                                         onClick = { showUpdateDialog = true },
                                     )
                                 }
@@ -5642,10 +5631,14 @@ private fun BitChordApp(
             }
         }
 
-        // ---- Update available (once per launch; held until the welcome is done) ----
+        // A notice opens only from the Home button or the Updates timeline.
         if (showUpdateDialog && onboardingComplete) {
             updateNotice?.let { update ->
-                UpdateDialogHost(update, hazeState, onClose = { showUpdateDialog = false })
+                if (updateAvailable != null) {
+                    UpdateDialogHost(update, hazeState, onClose = { showUpdateDialog = false })
+                } else {
+                    ReleaseNotesDialog(update, hazeState, onClose = { showUpdateDialog = false })
+                }
             }
         }
 
@@ -6424,7 +6417,7 @@ private fun UpdateDialogHost(
     val context = LocalContext.current
     UpdateAvailableDialog(
         version = update.version,
-        notes = update.notes,
+        notes = listOfNotNull(releaseDate(update.publishedAt), update.notes).joinToString("\n\n"),
         hazeState = hazeState,
         // A download in progress keeps running behind the closed
         // sheet — only the sheet itself goes away. The top bar's
@@ -6462,7 +6455,7 @@ private fun UpdateDialogHost(
  * done.
  */
 @Composable
-private fun UpdateAvailableAction(version: String, onClick: () -> Unit) {
+private fun UpdateAvailableAction(version: String, notesOnly: Boolean, onClick: () -> Unit) {
     val download by AppUpdateChecker.download.collectAsStateWithLifecycle()
     val downloading = download as? AppUpdateChecker.DownloadState.Downloading
     IosIconButton(onClick = onClick) {
@@ -6490,7 +6483,8 @@ private fun UpdateAvailableAction(version: String, onClick: () -> Unit) {
                 // has to read as "newer version" rather
                 // than as "something about your device".
                 Icons.Rounded.Upgrade,
-                contentDescription = stringResource(R.string.update_available, version),
+                contentDescription = if (notesOnly) stringResource(R.string.whats_new)
+                    else stringResource(R.string.update_available, version),
                 tint = MaterialTheme.colorScheme.primary,
             )
         }

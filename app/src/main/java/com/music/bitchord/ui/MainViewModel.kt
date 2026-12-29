@@ -1703,12 +1703,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 .debounce(300)
                 .collect { reloadRemoteDetail(com.music.bitchord.data.smb.SmbConfig.BROWSE_ID) }
         }
-        viewModelScope.launch {
-            // A leftover APK only means "Install Now" for the session that
-            // downloaded it — see AppUpdateChecker.clearCache.
-            AppUpdateChecker.clearCache(getApplication())
-            AppUpdateChecker.check()
-        }
     }
 
     /** Observe plays only while Home is visible. StateFlow also delivers changes made

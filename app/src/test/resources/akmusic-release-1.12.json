@@ -1,0 +1,33 @@
+[
+  {
+    "tag_name": "v1.12",
+    "name": "AKMUSIC 1.12",
+    "published_at": "2026-12-29T13:34:55Z",
+    "prerelease": false,
+    "draft": false,
+    "body": "AKMUSIC release notes",
+    "assets": [
+      {
+        "name": "AKMUSIC-1.12-arm64-v8a.apk",
+        "browser_download_url": "https://github.com/atul-k-dev/akmusic-releases/releases/download/v1.12/AKMUSIC-1.12-arm64-v8a.apk",
+        "digest": "sha256:19a1e4b7140183ec51e92e366e1718d86405baa86804c5cd7227dbe60c9f602f",
+        "state": "uploaded",
+        "size": 92151677
+      },
+      {
+        "name": "AKMUSIC-1.12-universal.apk",
+        "browser_download_url": "https://github.com/atul-k-dev/akmusic-releases/releases/download/v1.12/AKMUSIC-1.12-universal.apk",
+        "digest": "sha256:0ad539e8ff6d33cafd2e196a2f5ea7dc2a94dcebf844e0427ad537834567f1f0",
+        "state": "uploaded",
+        "size": 132219665
+      },
+      {
+        "name": "SHA256SUMS.txt",
+        "browser_download_url": "https://github.com/atul-k-dev/akmusic-releases/releases/download/v1.12/SHA256SUMS.txt",
+        "digest": "sha256:9137c318b58701c623e7f3c63f22e100f7af8d136a600298ed127bccf74c28aa",
+        "state": "uploaded",
+        "size": 186
+      }
+    ]
+  }
+]

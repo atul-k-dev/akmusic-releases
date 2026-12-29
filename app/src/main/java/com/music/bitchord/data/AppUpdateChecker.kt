@@ -16,8 +16,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.Serializable
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -29,20 +30,10 @@ import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 
-/**
- * AKMUSIC can use a dedicated GitHub Releases repository instead of
- * a store, so there's nothing to push an update notice on its own — this
- * polls the releases of [RELEASE_REPO] once per launch and compares them
- * against the running build. The phone app goes by the latest release's tag; the TV app,
- * which not every release ships, goes by the newest TV APK (see [findTvUpdate]).
- *
- * The update itself is also handled here: the release's `.apk` asset is
- * downloaded into the app's cache and handed to the system package installer,
- * so the whole round trip stays inside the app instead of bouncing out to a
- * browser.
- */
+/** APK selection, resumable downloads and Android installer handoff for [ReleaseFeed]. */
 object AppUpdateChecker {
 
+    @Serializable
     data class UpdateInfo(
         val version: String,
         val releaseUrl: String,
@@ -52,6 +43,10 @@ object AppUpdateChecker {
         val apkSize: Long? = null,
         /** The release's own Markdown body, shown as this update's "what's new". */
         val notes: String?,
+        val tag: String = version,
+        val title: String = version,
+        val publishedAt: Long = 0L,
+        val isOta: Boolean = false,
     )
 
     internal data class UpdateAsset(
@@ -76,17 +71,6 @@ object AppUpdateChecker {
     /** The request currently in flight, so a cancel can interrupt it mid-read. */
     @Volatile
     private var activeCall: Call? = null
-
-    // Enable updates only once AKMUSIC has a dedicated GitHub release repository.
-    private const val RELEASE_REPO = ""
-
-    private fun releasesUrl(repo: String) = "https://api.github.com/repos/$repo/releases"
-    private fun latestReleaseUrl(repo: String) = "${releasesUrl(repo)}/latest"
-    /** Newest first; how far back the TV app looks for the last release that shipped it. */
-    private fun recentReleasesUrl(repo: String) = "${releasesUrl(repo)}?per_page=30"
-    private const val TV_APK_PREFIX = "AKMUSICTV-"
-
-    private val json = Json { ignoreUnknownKeys = true }
 
     private val _available = MutableStateFlow<UpdateInfo?>(null)
     val available = _available.asStateFlow()
@@ -113,51 +97,18 @@ object AppUpdateChecker {
         val asset: UpdateAsset?,
     )
 
-    suspend fun check() = withContext(Dispatchers.IO) {
-        if (RELEASE_REPO.isBlank()) return@withContext
-        runCatching {
-            val prefix = BuildConfig.UPDATE_APK_PREFIX
-            val abis = Build.SUPPORTED_ABIS.toList()
-            val isTv = prefix == TV_APK_PREFIX
-            val candidate = candidateFrom(RELEASE_REPO, isTv, abis, prefix) ?: return@runCatching
-            val release = candidate.release
-            val url = release["html_url"]?.jsonPrimitive?.contentOrNull ?: return@runCatching
-            val asset = candidate.asset
-            if (isNewer(candidate.version, BuildConfig.VERSION_NAME)) {
-                _available.value = UpdateInfo(
-                    version = candidate.version,
-                    releaseUrl = url,
-                    apkUrl = asset?.url,
-                    apkSha256 = asset?.sha256,
-                    apkSize = asset?.size,
-                    notes = release["body"]?.jsonPrimitive?.contentOrNull,
-                )
-            }
-        }
-    }
+    private var skipAutomatic: String? = null
 
-    /**
-     * What the repo offers this app: its latest release, or for the TV app its
-     * newest TV APK. Null when the repo can't be reached or has nothing for
-     * this app.
-     */
-    private fun candidateFrom(repo: String, isTv: Boolean, abis: List<String>, prefix: String): Candidate? =
-        runCatching {
-            val request = Request.Builder()
-                .url(if (isTv) recentReleasesUrl(repo) else latestReleaseUrl(repo))
-                .build()
-            val body = Http.client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) null else response.body?.string()
-            } ?: return@runCatching null
-            val parsed = json.parseToJsonElement(body)
-            if (isTv) {
-                findTvUpdate(parsed as? JsonArray ?: return@runCatching null, abis, prefix)
-            } else {
-                val release = parsed as? JsonObject ?: return@runCatching null
-                val tag = release["tag_name"]?.jsonPrimitive?.contentOrNull ?: return@runCatching null
-                Candidate(release, tag.removePrefix("v"), selectUpdateApk(release, abis, prefix))
-            }
-        }.getOrNull()
+    @Synchronized
+    internal fun offer(update: UpdateInfo?) {
+        val current = _available.value
+        if (current?.apkUrl != update?.apkUrl || current?.apkSha256 != update?.apkSha256) {
+            if (downloadJob?.isActive == true) cancelDownload()
+            skipAutomatic = null
+            _download.value = DownloadState.Idle
+        }
+        _available.value = update
+    }
 
     /**
      * A release only carries the TV app when the TV app changed, so the latest
@@ -190,22 +141,16 @@ object AppUpdateChecker {
         return best
     }
 
-    /**
-     * Wipes any APK left over from a previous run. Called once at cold start
-     * so a downloaded update is only ever "Install Now" for the session that
-     * downloaded it — the next launch starts clean rather than trying to work
-     * out whether a leftover file is still good.
-     */
-    suspend fun clearCache(context: Context) = withContext(Dispatchers.IO) {
-        // The download now outlives the activity, so this can run in a process
-        // that is still downloading, or already holds a finished APK that the
-        // dialog offers as "Install Now": leave both alone.
-        if (downloadJob?.isActive == true || _download.value is DownloadState.Ready) return@withContext
-        // A half-finished `.part` file is kept on purpose: it is what lets an
-        // interrupted download pick up where it stopped instead of starting over
-        // (a leftover for an older version is removed by the next [downloadApk]).
-        File(context.cacheDir, CACHE_SUBDIR).listFiles()?.forEach {
-            if (!it.name.endsWith(PARTIAL_SUFFIX)) it.delete()
+    private fun targetFile(context: Context, info: UpdateInfo): File =
+        File(context.cacheDir, "$CACHE_SUBDIR/AKMUSIC-${info.version}-${info.apkSha256?.take(12)}.apk")
+
+    /** Reverify an existing APK on restart, even when Wi-Fi downloads are disabled. */
+    internal fun restoreCache(context: Context) {
+        val info = _available.value
+        if (info == null && downloadJob?.isActive != true) {
+            File(context.cacheDir, CACHE_SUBDIR).listFiles()?.forEach { it.delete() }
+        } else if (info != null && targetFile(context, info).isFile) {
+            startDownload(context, automatic = true, cachedOnly = true)
         }
     }
 
@@ -245,66 +190,62 @@ object AppUpdateChecker {
                 if (!ours) return@mapNotNull null
                 val digest = asset["digest"]?.jsonPrimitive?.contentOrNull
                     ?.removePrefix("sha256:")
-                    ?.takeIf { it.length == 64 }
+                    ?.takeIf { it.matches(Regex("[a-fA-F0-9]{64}")) }
                 val size = asset["size"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
                 UpdateAsset(name, url, digest, size)
             }
             .orEmpty()
 
-        supportedAbis.forEach { abi ->
-            apks.firstOrNull { it.name.substringBeforeLast('.').endsWith("_$abi", ignoreCase = true) }
-                ?.let { return it }
+        // Accept both the historic underscore split and AKMUSIC-1.12-arm64-v8a.apk.
+        // A different ABI must never be mistaken for a universal APK.
+        val version = """[vV]?[0-9]+(?:\.[0-9]+)*"""
+        fun match(suffix: String): UpdateAsset? {
+            val pattern = Regex(Regex.escape(prefix) + version + suffix + """\.apk""", RegexOption.IGNORE_CASE)
+            return apks.firstOrNull { pattern.matches(it.name) }
         }
-        return apks.firstOrNull { asset ->
-            asset.name.substringBeforeLast('.').substringAfter(prefix).none { it == '_' }
+        for (abi in supportedAbis) {
+            match("[-_]" + Regex.escape(abi))?.let { return it }
         }
+        return match("(?:[-_]universal)?")
     }
 
-    /**
-     * Starts the download on the checker's own scope, so it keeps going when
-     * the activity is closed or recreated. Does nothing if one is already
-     * running.
-     */
-    fun startDownload(context: Context) {
-        if (downloadJob?.isActive == true) return
+    @Synchronized
+    fun startDownload(context: Context, automatic: Boolean = false, cachedOnly: Boolean = false) {
+        val info = _available.value ?: return
+        if (info.apkUrl == null || downloadJob?.isActive == true || _download.value is DownloadState.Ready) return
+        if (automatic && (skipAutomatic == info.apkSha256 || _download.value is DownloadState.Failed)) return
         val appContext = context.applicationContext
-        // A cancelled download is no longer "active" but may still be winding
-        // down; let it finish first, or it would see downloadCancelled reset by
-        // this one and keep writing into the same `.part` file.
         val previous = downloadJob
+        if (!automatic) skipAutomatic = null
         downloadJob = downloadScope.launch {
             previous?.join()
-            downloadApk(appContext)
+            if (info.apkSha256 != _available.value?.apkSha256) return@launch
+            try {
+                downloadApk(appContext, info, automatic, cachedOnly)
+            } catch (cancelled: CancellationException) {
+                _download.value = DownloadState.Idle
+                throw cancelled
+            }
         }
     }
 
-    /**
-     * Streams the current update's APK into the app cache, reporting progress
-     * through [download]. The bytes land in a `.part` file that is kept if the
-     * transfer breaks (dropped connection, app killed): the next attempt asks
-     * the server for the rest with an HTTP Range request. Network errors and
-     * transient server answers are retried a few times with a growing delay.
-     * A finished file survives a cancelled dialog: until the state is reset,
-     * "Install Now" comes straight back without a second download.
-     */
-    suspend fun downloadApk(context: Context): Unit = withContext(Dispatchers.IO) {
-        val info = _available.value ?: return@withContext
-        val url = info.apkUrl ?: return@withContext
+    private suspend fun downloadApk(context: Context, info: UpdateInfo, automatic: Boolean, cachedOnly: Boolean) {
+        val url = info.apkUrl ?: return
         downloadCancelled = false
         _download.value = DownloadState.Downloading(0f)
 
         val dir = File(context.cacheDir, CACHE_SUBDIR).apply { mkdirs() }
-        val target = File(dir, "AKMUSIC-${info.version}.apk")
+        val target = targetFile(context, info)
         val partial = File(dir, target.name + PARTIAL_SUFFIX)
-        // Drop anything that isn't this version's partial download.
-        dir.listFiles()?.forEach { if (it != partial) it.delete() }
+        dir.listFiles()?.forEach { if (it != partial && it != target) it.delete() }
 
         var attempt = 0
         while (true) {
             try {
-                if (!transfer(url, partial)) {
+                if (target.exists() && !target.renameTo(partial)) target.delete()
+                if (partial.length() != info.apkSize && (cachedOnly || !transfer(url, partial, if (automatic) context else null))) {
                     _download.value = DownloadState.Idle
-                    return@withContext
+                    return
                 }
                 // Checked on the finished file rather than while streaming, so a
                 // download that was resumed across several attempts is covered too.
@@ -314,25 +255,31 @@ object AppUpdateChecker {
                     // install could pick it up.
                     partial.delete()
                     _download.value = DownloadState.Failed(failure)
-                    return@withContext
+                    return
                 }
                 // Not worth failing the whole download over: if the move
                 // doesn't take, the next pass finds the partial already
                 // complete (416) and tries the move again.
                 if (!partial.renameTo(target)) throw IOException("Couldn't save the downloaded update")
+                validateArchive(context, target, info)?.let { error ->
+                    target.delete()
+                    _download.value = DownloadState.Failed(error)
+                    return
+                }
+                if (downloadCancelled || _available.value?.apkSha256 != info.apkSha256) return
                 _download.value = DownloadState.Ready(target)
-                return@withContext
+                return
             } catch (e: CancellationException) {
                 _download.value = DownloadState.Idle
                 throw e
             } catch (e: IOException) {
                 if (downloadCancelled) {
                     _download.value = DownloadState.Idle
-                    return@withContext
+                    return
                 }
                 if (++attempt > MAX_RETRIES) {
                     _download.value = DownloadState.Failed(e.message ?: "Download failed")
-                    return@withContext
+                    return
                 }
                 // delay() throws CancellationException if the job is cancelled
                 // while waiting, which is deliberately left to propagate.
@@ -343,7 +290,7 @@ object AppUpdateChecker {
                 } else {
                     DownloadState.Failed(e.message ?: "Download failed")
                 }
-                return@withContext
+                return
             }
         }
     }
@@ -358,7 +305,9 @@ object AppUpdateChecker {
      * left for a later resume), true once the file is complete, and throws
      * [IOException] for anything worth another attempt.
      */
-    internal fun transfer(url: String, partial: File): Boolean {
+    internal fun transfer(url: String, partial: File, automatic: Context? = null): Boolean {
+        val network = automatic?.getSystemService(ConnectivityManager::class.java)
+        if (network?.isActiveNetworkMetered == true) return false
         val have = partial.length()
         val request = Request.Builder().url(url)
             // Plain bytes only: a compressed range could not be appended to
@@ -366,7 +315,7 @@ object AppUpdateChecker {
             .header("Accept-Encoding", "identity")
             .apply { if (have > 0) header("Range", "bytes=$have-") }
             .build()
-        val call = Http.client.newCall(request)
+        val call = Http.transportClient.newCall(request)
         activeCall = call
         try {
             if (downloadCancelled) return false
@@ -400,6 +349,7 @@ object AppUpdateChecker {
                 val total = remaining?.let { it + offset }
 
                 var written = offset
+                var checkNetworkAt = written + 1024 * 1024
                 body.byteStream().use { input ->
                     java.io.FileOutputStream(partial, resumed).use { output ->
                         val buffer = ByteArray(64 * 1024)
@@ -409,6 +359,10 @@ object AppUpdateChecker {
                             if (read == -1) break
                             output.write(buffer, 0, read)
                             written += read
+                            if (network != null && written >= checkNetworkAt) {
+                                if (network.isActiveNetworkMetered) return false
+                                checkNetworkAt = written + 1024 * 1024
+                            }
                             total?.let {
                                 _download.value =
                                     DownloadState.Downloading((written.toFloat() / it).coerceIn(0f, 1f))
@@ -429,7 +383,9 @@ object AppUpdateChecker {
      * connection stops now instead of when its read times out; the partial
      * file stays for a later resume.
      */
+    @Synchronized
     fun cancelDownload() {
+        skipAutomatic = _available.value?.apkSha256
         downloadCancelled = true
         activeCall?.cancel()
         downloadJob?.cancel()
@@ -474,47 +430,44 @@ object AppUpdateChecker {
      * Some TV builds have no such settings screen; there the installer is
      * launched anyway and shows its own "not allowed" prompt with a way in.
      */
-    fun installApk(context: Context, file: File) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !context.packageManager.canRequestPackageInstalls()
-        ) {
-            val opened = runCatching {
-                context.startActivity(
-                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
-                        .setData(Uri.parse("package:${context.packageName}"))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                )
-            }.isSuccess
-            if (opened) return
+    @Suppress("DEPRECATION")
+    private fun validateArchive(context: Context, file: File, info: UpdateInfo): String? {
+        val pm = context.packageManager
+        val archive = pm.getPackageArchiveInfo(file.absolutePath, PackageManager.GET_SIGNATURES)
+            ?: return "The downloaded APK is unreadable."
+        if (!isExpectedPackage(archive.packageName, context.packageName)) return "This APK is for a different app."
+        val current = pm.getPackageInfo(context.packageName, PackageManager.GET_SIGNATURES)
+        if (current.signatures.isNullOrEmpty() || current.signatures?.toSet() != archive.signatures?.toSet()) {
+            return "The APK signing certificate does not match the installed app."
         }
-        // Digest and size are checked before this point; also refuse an APK
-        // that is a different package, which would otherwise hand the user a
-        // silent failed install after a 100 MB download.
-        //
-        // Reported through the download state, never thrown: both the phone
-        // and TV dialogs call this straight from a click handler, so an
-        // exception here would crash the app (e.g. a dev build offered the
-        // release package).
-        val archive = runCatching { context.packageManager.getPackageArchiveInfo(file.absolutePath, 0) }.getOrNull()
-        if (!isExpectedPackage(archive?.packageName, context.packageName)) {
-            file.delete()
-            _download.value = DownloadState.Failed("Downloaded APK is not ${context.packageName}")
-            return
-        }
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        context.startActivity(
-            Intent(Intent.ACTION_INSTALL_PACKAGE)
-                .setDataAndType(uri, "application/vnd.android.package-archive")
-                .putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
-                .putExtra(Intent.EXTRA_RETURN_RESULT, true)
-                .addFlags(
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                        Intent.FLAG_ACTIVITY_NEW_TASK,
-                ),
-        )
+        val newer = if (Build.VERSION.SDK_INT >= 28) archive.longVersionCode > current.longVersionCode
+                    else archive.versionCode > current.versionCode
+        if (!newer || archive.versionName != info.version) return "This APK does not match the advertised upgrade."
+        return null
     }
 
-    /** Whether a downloaded APK's package is the one installed; an unreadable archive is not. */
+    /** Android requires the app-source permission and a separate confirmation by the user. */
+    fun installApk(context: Context, file: File) {
+        if ((_download.value as? DownloadState.Ready)?.file != file) return
+        runCatching {
+            if (!context.packageManager.canRequestPackageInstalls()) {
+                context.startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+                return
+            }
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            context.startActivity(
+                Intent(Intent.ACTION_VIEW)
+                    .setDataAndType(uri, "application/vnd.android.package-archive")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }.onFailure {
+            _download.value = DownloadState.Failed("Android could not open the package installer.")
+        }
+    }
+
     internal fun isExpectedPackage(archivePackage: String?, ownPackage: String): Boolean =
         archivePackage != null && archivePackage == ownPackage
 
@@ -535,7 +488,7 @@ object AppUpdateChecker {
      * the tag it was testing toward. Without this, a beta and the release it
      * matches compare equal and testers never get nudged onto the real build.
      */
-    private fun isNewer(latest: String, current: String): Boolean {
+    internal fun isNewer(latest: String, current: String): Boolean {
         val l = parseVersion(latest)
         val c = parseVersion(current)
         for (i in 0 until maxOf(l.parts.size, c.parts.size)) {
